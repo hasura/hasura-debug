@@ -67,6 +67,11 @@ import qualified Data.Graph.Inductive.Graph as FGL
 import qualified Data.Graph.Inductive.PatriciaTree as FGL
 import qualified Data.Graph.Inductive.Query.Dominators as FGL
 import qualified Data.Set as Set
+import Data.IORef
+import qualified Data.IntSet as IS
+import Data.Functor.Const (Const(..))
+import Data.Functor.Compose (Compose(..))
+import qualified Data.ByteString.Builder as BB
 
 
 -- Collect snapshot, stepping through so we have some control over memory usage:
@@ -101,6 +106,7 @@ main = do
              "ThunkCensus" -> pThunkCensus
              "InfoTableCensus" -> pInfoTableCensus
              "AnonClosure2" -> pAnonClosure2
+             "ExtractClosureGraph" -> pExtractClosureGraph
              _ -> error "That ain't it!"
 
      -- Find retainer paths (from GC roots down to) every currently-live
@@ -741,6 +747,18 @@ nullInfoTablePtr = InfoTablePtr 0
 
 
 -- TODO check out GHC.Debug.ParTrace everywhere we use `traceFromM`
+-- TODO `traceFromM` ran out of memory on the huge_schema snapshot (>23GB RSS
+--      at ~70% of blocks; heap profile showed decoded closures/info tables
+--      and selector thunks retained along its recursive traversal).
+--      'pExtractClosureGraph' instead uses an explicit worklist of
+--      ClosurePtrs + an IntSet visited set ('childPtrs' follows the same
+--      edges as traceFromM, minus CCSs): identical output on chinook, and
+--      huge_schema finished in 4 min at 4.5GB peak RSS. Factor that loop out
+--      into a reusable traversal and switch the other passes over to it.
+--      Caveat: passes that rely on closTrace's `continue` to run code after
+--      a closure's children have been traversed (e.g. tracking the current
+--      path or parent) can't be ported as-is; they'd need explicit "exit"
+--      entries pushed onto the worklist.
 -- TODO add to ghc-debug
 emptyTraceFunctions :: (MonadTrans m, Monad (m DebugM))=> TraceFunctions m
 emptyTraceFunctions =
@@ -2029,3 +2047,157 @@ pDupClosures e = do
                   , am
                   )
       continue
+
+
+-- ============================================================================
+-- Closure free-variable sharing (GHC #14461 and related schemes)
+-- ============================================================================
+--
+-- Dump every live dynamic function closure, thunk, PAP and AP, along with the
+-- constructors they point to, to a TSV file (path from $CLOSURE_GRAPH_OUT,
+-- default "closure-graph.tsv"), for offline analysis of which free-variable
+-- sharing schemes could save space.
+--
+-- Record formats (tab-separated):
+--
+--   <K> addr tid size_bytes fields     K: F fun, T thunk, P pap, A ap
+--   C   addr tid size_bytes fields     constructor pointed to by one of the above
+--   S   referrer_kind pointee_tid count   static closures referenced from fields
+--   I   tid closure_type name module position type label   (source info)
+--
+-- fields: comma-separated "addr:kind" (pointer fields only, in order). kind is
+-- the pointee's kind: F T P A C, S static, I indirection/blackhole, O other,
+-- or x (not dereferenced; used for constructor fields). Pointers outside the
+-- dynamic heap are classified S regardless of closure type.
+
+closureKindChar :: ClosureType -> Char
+closureKindChar ct
+  | "_STATIC" `isSuffixOf` s || s == "CONSTR_NOCAF" = 'S'
+  | "FUN" `isPrefixOf` s    = 'F'
+  | "THUNK" `isPrefixOf` s  = 'T'
+  | "CONSTR" `isPrefixOf` s = 'C'
+  | s == "PAP"              = 'P'
+  | s == "AP"               = 'A'
+  | s == "BLACKHOLE" || "IND" `isPrefixOf` s = 'I'
+  | otherwise               = 'O'
+  where s = show ct
+
+closurePtrWord :: ClosurePtr -> Word64
+closurePtrWord cp = case cp of { ClosurePtr w -> w }
+
+-- | The GHC heap is reserved at 0x4200000000 (1TB) on 64-bit Linux; anything
+-- else (e.g. static closures in the executable or shared objects) is static.
+inDynamicHeap :: ClosurePtr -> Bool
+inDynamicHeap cp = w >= 0x4200000000 && w < 0x4200000000 + 2^(40::Int)
+  where w = closurePtrWord cp
+
+infoTablePtrWord :: InfoTablePtr -> Word64
+infoTablePtrWord (InfoTablePtr w) = w
+
+pointerFields :: SizedClosure -> [ClosurePtr]
+pointerFields (DCS _ clos) = getConst $
+  hextraverse (const (Const [])) (const (Const [])) (const (Const []))
+              (const (Const [])) (const (Const [])) (\p -> Const [p]) clos
+
+pExtractClosureGraph :: Debuggee -> IO ()
+pExtractClosureGraph e = do
+  out <- fromMaybe "closure-graph.tsv" <$> lookupEnv "CLOSURE_GRAPH_OUT"
+  h <- openFile out WriteMode
+  hSetBinaryMode h True
+  hSetBuffering h (BlockBuffering (Just (4*1024*1024)))
+  emittedCons <- newIORef IS.empty
+  tidsRef     <- newIORef (Set.empty :: Set.Set InfoTablePtr)
+  counter     <- newIORef (0 :: Int)
+  staticRef   <- newIORef (Map.empty :: Map.Map (Char, InfoTablePtr) Int)
+  pause e
+  runTrace e $ do
+    _bs <- precacheBlocks
+    liftIO $ hPutStrLn stderr "Done precacheBlocks"
+    roots <- gcRoots
+    liftIO $ hPutStrLn stderr "Done gcRoots, walking heap..."
+    -- Explicit worklist instead of 'traceFromM': its recursive traversal
+    -- retains decoded closures along deep paths and ran out of memory on
+    -- the huge_schema heap.
+    visited <- liftIO $ newIORef IS.empty
+    nvisit  <- liftIO $ newIORef (0 :: Int)
+    let loop [] = return ()
+        loop (cp:rest) = do
+          let key = fromIntegral (closurePtrWord cp)
+          seen <- liftIO $ IS.member key <$> readIORef visited
+          if seen then loop rest else do
+            liftIO $ modifyIORef' visited (IS.insert key)
+            nv <- liftIO $ atomicModifyIORef' nvisit (\x -> (x + 1, x + 1))
+            when (nv `mod` 1000000 == 0) $ liftIO $ hPutStrLn stderr ("Visited " <> show nv)
+            sc <- dereferenceClosure cp
+            closTraceFunc h emittedCons tidsRef counter staticRef cp sc
+            kids <- childPtrs sc
+            loop (kids ++ rest)
+    loop roots
+    liftIO $ hPutStrLn stderr "Done walking; writing info table source info..."
+    statics <- liftIO $ readIORef staticRef
+    -- S <referrer kind> <pointee tid> <count>: static closures pointed to by
+    -- fields of live fun-like closures
+    liftIO $ forM_ (Map.toList statics) $ \((rk, stid), cnt) -> do
+      modifyIORef' tidsRef (Set.insert stid)
+      BB.hPutBuilder h $ BB.char7 'S' <> BB.char7 '\t' <> BB.char7 rk <> BB.char7 '\t'
+        <> BB.word64Hex (infoTablePtrWord stid) <> BB.char7 '\t' <> BB.intDec cnt <> BB.char7 '\n'
+    tids <- liftIO $ readIORef tidsRef
+    forM_ (Set.toList tids) $ \tid -> do
+      mbSI <- getSourceInfo tid
+      let cols = case mbSI of
+            Nothing -> []
+            Just SourceInformation{..} ->
+              [show infoClosureType, infoName, infoModule, infoPosition, infoType, infoLabel]
+          clean = map (\c -> if c == '\t' || c == '\n' then ' ' else c)
+      liftIO $ BB.hPutBuilder h $
+        BB.char7 'I' <> BB.char7 '\t' <> BB.word64Hex (infoTablePtrWord tid)
+        <> mconcat [ BB.char7 '\t' <> BB.stringUtf8 (clean c) | c <- cols ]
+        <> BB.char7 '\n'
+  resume e
+  hClose h
+  n <- readIORef counter
+  hPutStrLn stderr $ "Wrote " <> show n <> " closure records to " <> out
+  where
+    childPtrs :: SizedClosure -> DebugM [ClosurePtr]
+    -- children as 'traceFromM' follows them (minus cost-centre stacks)
+    childPtrs sc = getConst <$> getCompose (hextraverse gccs gsrt gop gocd gos gp sc)
+      where
+        gp p   = Compose (pure (Const [p]))
+        gccs _ = Compose (pure (Const []))
+        gocd _ = Compose (pure (Const []))
+        gsrt p = Compose (Const . F.toList <$> dereferenceSRT p)
+        gos s  = Compose (Const . F.toList <$> dereferenceStack s)
+        gop p  = Compose (Const . F.toList <$> dereferencePapPayload p)
+
+    closTraceFunc h emittedCons tidsRef counter staticRef cp sc@(DCS (Size sz) clos) = do
+      let k = closureKindChar (tipe (decodedTable (info clos)))
+      when (k `elem` ("FTPA" :: String)) $ do
+        let fields = pointerFields sc
+        kinds <- forM fields $ \f -> do
+          fsc@(DCS (Size fsz) fclos) <- dereferenceClosure f
+          let fk | not (inDynamicHeap f) = 'S'
+                 | otherwise = closureKindChar (tipe (decodedTable (info fclos)))
+          when (fk == 'S') $ liftIO $
+            modifyIORef' staticRef (Map.insertWith (+) (k, tableId (info fclos)) (1::Int))
+          when (fk == 'C') $ do
+            let key = fromIntegral (closurePtrWord f)
+            seen <- liftIO $ IS.member key <$> readIORef emittedCons
+            unless seen $ liftIO $ do
+              modifyIORef' emittedCons (IS.insert key)
+              emitRecord h tidsRef counter 'C' f (tableId (info fclos)) fsz
+                [ (g, 'x') | g <- pointerFields fsc ]
+          return fk
+        liftIO $ emitRecord h tidsRef counter k cp (tableId (info clos)) sz (zip fields kinds)
+
+    emitRecord h tidsRef counter k cp tid sz fields = do
+      modifyIORef' tidsRef (Set.insert tid)
+      modifyIORef' counter (+1)
+      BB.hPutBuilder h $
+        BB.char7 k <> BB.char7 '\t' <> BB.word64Hex (closurePtrWord cp)
+        <> BB.char7 '\t' <> BB.word64Hex (infoTablePtrWord tid)
+        <> BB.char7 '\t' <> BB.intDec sz
+        <> BB.char7 '\t'
+        <> mconcat (intersperse (BB.char7 ',')
+                      [ BB.word64Hex (closurePtrWord f) <> BB.char7 ':' <> BB.char7 fk
+                      | (f, fk) <- fields ])
+        <> BB.char7 '\n'
